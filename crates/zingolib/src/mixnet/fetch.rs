@@ -121,12 +121,14 @@ impl From<HttpResponseError> for MixnetFetchError {
 }
 
 /// What one request sends: the URL, the JSON body of a POST (none for a
-/// GET), the deadline of the whole call and the largest body it accepts.
+/// GET), the deadline of the whole call, the longest the connection may take
+/// within it, and the largest body it accepts.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FetchRequest<'a> {
     pub(crate) url: &'a http::Uri,
     pub(crate) json_body: Option<&'a str>,
     pub(crate) timeout: Duration,
+    pub(crate) connect_timeout: Duration,
     pub(crate) body_limit: usize,
 }
 
@@ -142,7 +144,7 @@ async fn request_by_deadline(
         });
     }
     let url = request.url.to_string();
-    let connect_timeout = remaining.min(FETCH_CONNECT_TIMEOUT);
+    let connect_timeout = remaining.min(request.connect_timeout);
     Ok(match request.json_body {
         None => {
             dial.fetch_response(&url, remaining, connect_timeout, request.body_limit)
@@ -218,6 +220,7 @@ mod tests {
             url,
             json_body: None,
             timeout,
+            connect_timeout: FETCH_CONNECT_TIMEOUT,
             body_limit: FETCH_BODY_LIMIT,
         }
     }

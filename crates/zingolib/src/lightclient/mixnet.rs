@@ -1113,6 +1113,7 @@ impl LightClient {
                 url: &url,
                 json_body: None,
                 timeout,
+                connect_timeout: crate::mixnet::fetch::FETCH_CONNECT_TIMEOUT,
                 body_limit: crate::mixnet::fetch::FETCH_BODY_LIMIT,
             })
             .await
@@ -1144,6 +1145,9 @@ impl MixnetPoster {
     /// - Sends one HTTPS POST of `json_body` to `url` over the mixnet,
     ///   without following a redirect.
     ///
+    /// The connection may take the whole of `timeout`: through the mixnet
+    /// the SOCKS5 and TLS handshakes alone often pass ten seconds.
+    ///
     /// `url` must be `https` on port 443, `timeout` greater than zero and
     /// `body_limit` at most
     /// [`POST_BODY_LIMIT_MAX`](crate::mixnet::fetch::POST_BODY_LIMIT_MAX).
@@ -1166,6 +1170,7 @@ impl MixnetPoster {
             url: &url,
             json_body: Some(json_body),
             timeout,
+            connect_timeout: timeout,
             body_limit,
         })
         .await
