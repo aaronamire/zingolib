@@ -132,6 +132,23 @@ pub(crate) struct FetchRequest<'a> {
     pub(crate) body_limit: usize,
 }
 
+impl FetchRequest<'_> {
+    /// The refusals that need no route: a URL the exit policy rejects, a zero
+    /// timeout, a body limit above [`POST_BODY_LIMIT_MAX`].
+    pub(crate) fn check(&self) -> Result<(), MixnetFetchError> {
+        if !crate::mixnet::probe::probe_eligible(self.url) {
+            return Err(MixnetFetchError::Ineligible(self.url.clone()));
+        }
+        if self.timeout.is_zero() {
+            return Err(MixnetFetchError::ZeroTimeout);
+        }
+        if self.body_limit > POST_BODY_LIMIT_MAX {
+            return Err(MixnetFetchError::BodyLimitTooLarge(self.body_limit));
+        }
+        Ok(())
+    }
+}
+
 async fn request_by_deadline(
     dial: ConduitDial,
     request: FetchRequest<'_>,
@@ -225,6 +242,61 @@ mod tests {
         }
     }
 
+    const ZNS_URL: &str = "https://light.zcash.me/zns-testnet";
+    const RPC_BODY: &str = r#"{"jsonrpc":"2.0","id":1,"method":"resolve","params":{}}"#;
+
+    fn post(url: &http::Uri, timeout: Duration, body_limit: usize) -> FetchRequest<'_> {
+        FetchRequest {
+            url,
+            json_body: Some(RPC_BODY),
+            timeout,
+            connect_timeout: timeout,
+            body_limit,
+        }
+    }
+
+    #[test]
+    fn a_post_within_the_rules_passes_the_check() {
+        let url: http::Uri = ZNS_URL.parse().expect("static uri");
+        assert!(post(&url, A_TIMEOUT, POST_BODY_LIMIT_MAX).check().is_ok());
+        assert!(get(&url, A_TIMEOUT).check().is_ok());
+    }
+
+    #[test]
+    fn a_post_body_limit_above_the_maximum_is_refused() {
+        let url: http::Uri = ZNS_URL.parse().expect("static uri");
+        let refusal = post(&url, A_TIMEOUT, POST_BODY_LIMIT_MAX + 1)
+            .check()
+            .expect_err("a limit above the server's own maximum must refuse");
+        assert!(matches!(
+            refusal,
+            MixnetFetchError::BodyLimitTooLarge(limit) if limit == POST_BODY_LIMIT_MAX + 1
+        ));
+    }
+
+    #[test]
+    fn a_post_with_a_zero_timeout_is_refused() {
+        let url: http::Uri = ZNS_URL.parse().expect("static uri");
+        let refusal = post(&url, Duration::ZERO, POST_BODY_LIMIT_MAX)
+            .check()
+            .expect_err("a zero timeout must refuse");
+        assert!(matches!(refusal, MixnetFetchError::ZeroTimeout));
+    }
+
+    #[test]
+    fn a_post_to_anything_but_https_on_443_is_refused() {
+        for url in [
+            "http://light.zcash.me/zns-testnet",
+            "https://light.zcash.me:8443/zns-testnet",
+        ] {
+            let url: http::Uri = url.parse().expect("static uri");
+            let refusal = post(&url, A_TIMEOUT, POST_BODY_LIMIT_MAX)
+                .check()
+                .expect_err("the exit policy allows https on 443 only");
+            assert!(matches!(refusal, MixnetFetchError::Ineligible(_)), "{url}");
+        }
+    }
+
     #[test]
     fn a_failure_that_never_used_the_exit_does_not_suspect_it() {
         assert!(!suspects_exit(&MixnetFetchError::DeadlineExceeded {
@@ -262,10 +334,13 @@ mod tests {
         let url: http::Uri = "https://rates.test/latest".parse().expect("static uri");
         let timeout = Duration::from_millis(1);
 
-        let error =
-            request_by_deadline(conduit.dial(), get(&url, timeout), tokio::time::Instant::now())
-                .await
-            .expect_err("no time remains for the request");
+        let error = request_by_deadline(
+            conduit.dial(),
+            get(&url, timeout),
+            tokio::time::Instant::now(),
+        )
+        .await
+        .expect_err("no time remains for the request");
         assert!(
             matches!(error, MixnetFetchError::DeadlineExceeded { timeout: given } if given == timeout),
             "the refusal must report the caller's deadline: {error}"

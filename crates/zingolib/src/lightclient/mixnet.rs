@@ -1108,15 +1108,15 @@ impl LightClient {
         url: http::Uri,
         timeout: std::time::Duration,
     ) -> Result<crate::mixnet::fetch::MixnetFetch, LightClientError> {
-        self.mixnet_poster()?
-            .request(crate::mixnet::fetch::FetchRequest {
-                url: &url,
-                json_body: None,
-                timeout,
-                connect_timeout: crate::mixnet::fetch::FETCH_CONNECT_TIMEOUT,
-                body_limit: crate::mixnet::fetch::FETCH_BODY_LIMIT,
-            })
-            .await
+        let request = crate::mixnet::fetch::FetchRequest {
+            url: &url,
+            json_body: None,
+            timeout,
+            connect_timeout: crate::mixnet::fetch::FETCH_CONNECT_TIMEOUT,
+            body_limit: crate::mixnet::fetch::FETCH_BODY_LIMIT,
+        };
+        request.check()?;
+        self.mixnet_poster()?.request(request).await
     }
 
     /// The route a later request over the mixnet takes, owned so the caller
@@ -1163,30 +1163,21 @@ impl MixnetPoster {
         timeout: std::time::Duration,
         body_limit: usize,
     ) -> Result<crate::mixnet::fetch::MixnetFetch, LightClientError> {
-        if body_limit > crate::mixnet::fetch::POST_BODY_LIMIT_MAX {
-            return Err(crate::mixnet::fetch::MixnetFetchError::BodyLimitTooLarge(body_limit).into());
-        }
-        self.request(crate::mixnet::fetch::FetchRequest {
+        let request = crate::mixnet::fetch::FetchRequest {
             url: &url,
             json_body: Some(json_body),
             timeout,
             connect_timeout: timeout,
             body_limit,
-        })
-        .await
+        };
+        request.check()?;
+        self.request(request).await
     }
 
     async fn request(
         self,
         request: crate::mixnet::fetch::FetchRequest<'_>,
     ) -> Result<crate::mixnet::fetch::MixnetFetch, LightClientError> {
-        use crate::mixnet::fetch::MixnetFetchError;
-        if !crate::mixnet::probe::probe_eligible(request.url) {
-            return Err(MixnetFetchError::Ineligible(request.url.clone()).into());
-        }
-        if request.timeout.is_zero() {
-            return Err(MixnetFetchError::ZeroTimeout.into());
-        }
         crate::mixnet::fetch::fetch_url(&self.pools, self.session.dial(), request)
             .await
             .map_err(LightClientError::from)
@@ -1317,6 +1308,30 @@ mod tests {
 
             for client in [&unattached, &switched_off] {
                 let error = fetch_refusal(client, rates_url()).await;
+                assert!(
+                    matches!(
+                        error,
+                        LightClientError::MixnetNotReady(crate::mixnet::MixnetNotReady::Unattached)
+                    ),
+                    "the refusal must be typed, not prose: {error}"
+                );
+            }
+        }
+
+        /// The POST that carries the ZNS name list is mixnet-only, like the
+        /// consumer fetch: an unattached or switched-off transport gives no
+        /// poster, and the nakednet send policy does not give one either.
+        #[tokio::test]
+        async fn the_zns_post_is_mixnet_only() {
+            let unattached = LightClient::new_for_test(wallet()).await;
+            unattached.set_transmit_policy(crate::mixnet::TransmitPolicy::Nakednet);
+            let mut switched_off = LightClient::new_for_test(wallet()).await;
+            switched_off.disable_mixnet().await;
+
+            for client in [&unattached, &switched_off] {
+                let Err(error) = client.mixnet_poster() else {
+                    panic!("no transport is ready, so there must be no poster");
+                };
                 assert!(
                     matches!(
                         error,

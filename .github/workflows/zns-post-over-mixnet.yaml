@@ -1,0 +1,39 @@
+# Checks the POST-over-the-mixnet change of this fork's feat/zns-over-mixnet
+# branch (Zcash Build Weekend Kazakhstan, "Private Names for Zingo") on every
+# push to it: formatting, and the two test suites that cover the change. Not
+# meant for upstream, whose own CI runs in its build image.
+name: ZNS POST over the mixnet
+
+on:
+  push:
+    branches: [feat/zns-over-mixnet]
+  workflow_dispatch:
+
+concurrency:
+  group: zns-post-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: System libraries
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev pkg-config protobuf-compiler
+
+      # rust-toolchain.toml pins the compiler; rustup installs it on first use.
+      - name: Toolchain
+        run: rustup show active-toolchain
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Formatting
+        run: cargo fmt --all -- --check
+
+      - name: zl-netutils POST tests (body, content type, no redirect, size limit)
+        run: cargo test -p zl-netutils --features socks5-fetch --lib socks5_fetch
+
+      - name: zingolib mixnet tests (POST is mixnet-only; refusals before the route)
+        run: cargo test -p zingolib --features nym --lib mixnet

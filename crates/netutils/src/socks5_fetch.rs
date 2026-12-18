@@ -382,7 +382,9 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("an ephemeral port is free on loopback");
-        let address = listener.local_addr().expect("a bound listener has an address");
+        let address = listener
+            .local_addr()
+            .expect("a bound listener has an address");
         let (sent, received) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.expect("the test connects once");
@@ -424,7 +426,10 @@ mod tests {
                 .contains(&format!("content-type: {JSON_CONTENT_TYPE}")),
             "{request}"
         );
-        assert!(request.ends_with(&format!("\r\n\r\n{RPC_BODY}")), "{request}");
+        assert!(
+            request.ends_with(&format!("\r\n\r\n{RPC_BODY}")),
+            "{request}"
+        );
     }
 
     #[tokio::test]
