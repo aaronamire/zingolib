@@ -25,6 +25,9 @@ impl Socks5FetchError {
     }
 }
 
+/// The content type of a POST body.
+const JSON_CONTENT_TYPE: &str = "application/json";
+
 /// The scheme a SOCKS5 proxy URL carries so the destination host resolves at
 /// the exit rather than locally.
 const SOCKS5_REMOTE_DNS_SCHEME: &str = "socks5h";
@@ -109,15 +112,16 @@ fn classify_error(
     }
 }
 
-/// The parameters of an HTTP GET request.
-struct GetRequest<'a> {
+/// The parameters of an HTTP request: a GET, or a POST of a JSON body.
+struct HttpRequest<'a> {
     socks5_proxy: Option<&'a str>,
     url: &'a str,
+    json_body: Option<&'a str>,
     request_timeout: Duration,
     connect_timeout: Duration,
 }
 
-impl GetRequest<'_> {
+impl HttpRequest<'_> {
     fn error(&self, source: reqwest::Error) -> Socks5FetchError {
         Socks5FetchError {
             failure: classify_error(&source, self.socks5_proxy, self.url, self.request_timeout),
@@ -136,13 +140,19 @@ impl GetRequest<'_> {
                 .map_err(|source| self.error(source))?;
             builder = builder.proxy(proxy);
         }
-        builder
-            .build()
-            .map_err(|source| self.error(source))?
-            .get(self.url)
-            .send()
-            .await
-            .map_err(|source| self.error(source))
+        if self.json_body.is_some() {
+            // A redirect could carry the body to a host the caller never named.
+            builder = builder.redirect(reqwest::redirect::Policy::none());
+        }
+        let client = builder.build().map_err(|source| self.error(source))?;
+        let request = match self.json_body {
+            None => client.get(self.url),
+            Some(body) => client
+                .post(self.url)
+                .header(reqwest::header::CONTENT_TYPE, JSON_CONTENT_TYPE)
+                .body(body.to_owned()),
+        };
+        request.send().await.map_err(|source| self.error(source))
     }
 
     async fn text(&self) -> Result<String, Socks5FetchError> {
@@ -213,9 +223,10 @@ impl ConduitDial {
         connect_timeout: Duration,
     ) -> Result<String, Socks5FetchError> {
         let proxy = self.socks5().to_string();
-        GetRequest {
+        HttpRequest {
             socks5_proxy: Some(&proxy),
             url,
+            json_body: None,
             request_timeout,
             connect_timeout,
         }
@@ -237,10 +248,48 @@ impl ConduitDial {
         connect_timeout: Duration,
         body_limit: usize,
     ) -> Result<HttpResponse, HttpResponseError> {
+        self.response(url, None, request_timeout, connect_timeout, body_limit)
+            .await
+    }
+
+    /// - Sends a POST of `json_body` to `url` through the conduit's SOCKS5
+    ///   proxy, without following a redirect.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request fails or the body is larger than
+    /// `body_limit`.
+    pub async fn post_json_response(
+        &self,
+        url: &str,
+        json_body: &str,
+        request_timeout: Duration,
+        connect_timeout: Duration,
+        body_limit: usize,
+    ) -> Result<HttpResponse, HttpResponseError> {
+        self.response(
+            url,
+            Some(json_body),
+            request_timeout,
+            connect_timeout,
+            body_limit,
+        )
+        .await
+    }
+
+    async fn response(
+        &self,
+        url: &str,
+        json_body: Option<&str>,
+        request_timeout: Duration,
+        connect_timeout: Duration,
+        body_limit: usize,
+    ) -> Result<HttpResponse, HttpResponseError> {
         let proxy = self.socks5().to_string();
-        GetRequest {
+        HttpRequest {
             socks5_proxy: Some(&proxy),
             url,
+            json_body,
             request_timeout,
             connect_timeout,
         }
@@ -257,9 +306,10 @@ pub async fn fetch_text_untunneled(
     request_timeout: Duration,
     connect_timeout: Duration,
 ) -> Result<String, Socks5FetchError> {
-    GetRequest {
+    HttpRequest {
         socks5_proxy: None,
         url,
+        json_body: None,
         request_timeout,
         connect_timeout,
     }
@@ -275,27 +325,157 @@ mod tests {
 
     const REQUEST_BOUND: Duration = Duration::from_secs(5);
 
-    fn untunneled(url: &str) -> GetRequest<'_> {
-        GetRequest {
+    fn untunneled(url: &str) -> HttpRequest<'_> {
+        HttpRequest {
             socks5_proxy: None,
             url,
+            json_body: None,
             request_timeout: REQUEST_BOUND,
             connect_timeout: REQUEST_BOUND,
         }
     }
 
-    async fn serve_raw(response: String) -> String {
+    fn untunneled_post<'a>(url: &'a str, json_body: &'a str) -> HttpRequest<'a> {
+        HttpRequest {
+            json_body: Some(json_body),
+            ..untunneled(url)
+        }
+    }
+
+    const HEADER_END: &[u8] = b"\r\n\r\n";
+    const READ_CHUNK: usize = 2048;
+
+    /// The declared body length of a request whose headers are complete.
+    fn declared_length(head: &str) -> usize {
+        head.lines()
+            .find_map(|line| {
+                let (name, length) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| length.trim().parse().ok())?
+            })
+            .unwrap_or_default()
+    }
+
+    /// Reads one request: its headers and as much body as they declare.
+    async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
+        let mut request = Vec::new();
+        let mut chunk = [0u8; READ_CHUNK];
+        loop {
+            let read = socket.read(&mut chunk).await.unwrap_or_default();
+            request.extend_from_slice(&chunk[..read]);
+            let complete = request
+                .windows(HEADER_END.len())
+                .position(|window| window == HEADER_END)
+                .is_some_and(|end| {
+                    let head = String::from_utf8_lossy(&request[..end]);
+                    request.len() >= end + HEADER_END.len() + declared_length(&head)
+                });
+            if read == 0 || complete {
+                return String::from_utf8_lossy(&request).into_owned();
+            }
+        }
+    }
+
+    /// - Binds an ephemeral port and spawns a task that answers one
+    ///   connection with `response`, then sends the request it read.
+    async fn serve_recording(response: String) -> (String, tokio::sync::oneshot::Receiver<String>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("bind an ephemeral port");
-        let address = listener.local_addr().expect("local addr");
+            .expect("an ephemeral port is free on loopback");
+        let address = listener.local_addr().expect("a bound listener has an address");
+        let (sent, received) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.expect("one connection");
-            let mut request = [0u8; 2048];
-            let _ = socket.read(&mut request).await;
+            let (mut socket, _) = listener.accept().await.expect("the test connects once");
+            let request = read_request(&mut socket).await;
             let _ = socket.write_all(response.as_bytes()).await;
+            let _ = sent.send(request);
         });
-        format!("http://{address}/")
+        (format!("http://{address}/"), received)
+    }
+
+    async fn serve_raw(response: String) -> String {
+        serve_recording(response).await.0
+    }
+
+    fn ok_response(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    const RPC_BODY: &str = r#"{"jsonrpc":"2.0","id":1,"method":"resolve","params":{}}"#;
+
+    #[tokio::test]
+    async fn a_post_carries_its_json_body_and_content_type() {
+        let (url, request) = serve_recording(ok_response("[]")).await;
+
+        let response = untunneled_post(&url, RPC_BODY)
+            .response(READ_CHUNK)
+            .await
+            .expect("the server answers 200");
+        let request = request.await.expect("the server read one request");
+
+        assert_eq!(response.body, "[]");
+        assert!(request.starts_with("POST / HTTP/1.1\r\n"), "{request}");
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains(&format!("content-type: {JSON_CONTENT_TYPE}")),
+            "{request}"
+        );
+        assert!(request.ends_with(&format!("\r\n\r\n{RPC_BODY}")), "{request}");
+    }
+
+    #[tokio::test]
+    async fn a_get_stays_a_get_without_a_body() {
+        let (url, request) = serve_recording(ok_response("ok")).await;
+
+        untunneled(&url)
+            .response(READ_CHUNK)
+            .await
+            .expect("the server answers 200");
+        let request = request.await.expect("the server read one request");
+
+        assert!(request.starts_with("GET / HTTP/1.1\r\n"), "{request}");
+        assert!(request.ends_with("\r\n\r\n"), "{request}");
+    }
+
+    #[tokio::test]
+    async fn a_post_does_not_follow_a_redirect() {
+        let (elsewhere, followed) = serve_recording(ok_response("followed")).await;
+        let redirect = format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: {elsewhere}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let (url, _) = serve_recording(redirect).await;
+
+        let response = untunneled_post(&url, RPC_BODY)
+            .response(READ_CHUNK)
+            .await
+            .expect("a redirect is a response");
+
+        assert_eq!(response.status, 307);
+        drop(response);
+        assert!(
+            tokio::time::timeout(REQUEST_BOUND / 10, followed)
+                .await
+                .is_err(),
+            "the redirect target must never be reached"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_post_reply_over_the_limit_is_refused() {
+        let url = serve_raw(ok_response("123456789")).await;
+
+        let error = untunneled_post(&url, RPC_BODY)
+            .response(8)
+            .await
+            .expect_err("a body over the limit is refused");
+        assert!(
+            matches!(error, HttpResponseError::BodyTooLarge { limit: 8 }),
+            "the refusal must report the limit: {error}"
+        );
     }
 
     async fn serve_once(status_line: &'static str, body: &'static str) -> String {

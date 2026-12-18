@@ -1108,15 +1108,81 @@ impl LightClient {
         url: http::Uri,
         timeout: std::time::Duration,
     ) -> Result<crate::mixnet::fetch::MixnetFetch, LightClientError> {
-        use crate::mixnet::fetch::MixnetFetchError;
-        if !crate::mixnet::probe::probe_eligible(&url) {
-            return Err(MixnetFetchError::Ineligible(url).into());
+        self.mixnet_poster()?
+            .request(crate::mixnet::fetch::FetchRequest {
+                url: &url,
+                json_body: None,
+                timeout,
+                body_limit: crate::mixnet::fetch::FETCH_BODY_LIMIT,
+            })
+            .await
+    }
+
+    /// The route a later request over the mixnet takes, owned so the caller
+    /// can release its hold on this client before the request starts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LightClientError::MixnetNotReady`] if the mixnet is not
+    /// ready.
+    pub fn mixnet_poster(&self) -> Result<MixnetPoster, LightClientError> {
+        Ok(MixnetPoster {
+            pools: self.exit_pools.clone(),
+            session: self.mixnet_only_route()?,
+        })
+    }
+}
+
+/// A route over the mixnet taken from a [`LightClient`], holding no borrow
+/// of it.
+pub struct MixnetPoster {
+    pools: std::sync::Arc<crate::mixnet::pools::Pools>,
+    session: crate::mixnet::MixnetConduit,
+}
+
+impl MixnetPoster {
+    /// - Sends one HTTPS POST of `json_body` to `url` over the mixnet,
+    ///   without following a redirect.
+    ///
+    /// `url` must be `https` on port 443, `timeout` greater than zero and
+    /// `body_limit` at most
+    /// [`POST_BODY_LIMIT_MAX`](crate::mixnet::fetch::POST_BODY_LIMIT_MAX).
+    /// An error status is also returned, so the caller must check it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LightClientError::MixnetFetch`] for every failure.
+    pub async fn post_json(
+        self,
+        url: http::Uri,
+        json_body: &str,
+        timeout: std::time::Duration,
+        body_limit: usize,
+    ) -> Result<crate::mixnet::fetch::MixnetFetch, LightClientError> {
+        if body_limit > crate::mixnet::fetch::POST_BODY_LIMIT_MAX {
+            return Err(crate::mixnet::fetch::MixnetFetchError::BodyLimitTooLarge(body_limit).into());
         }
-        if timeout.is_zero() {
+        self.request(crate::mixnet::fetch::FetchRequest {
+            url: &url,
+            json_body: Some(json_body),
+            timeout,
+            body_limit,
+        })
+        .await
+    }
+
+    async fn request(
+        self,
+        request: crate::mixnet::fetch::FetchRequest<'_>,
+    ) -> Result<crate::mixnet::fetch::MixnetFetch, LightClientError> {
+        use crate::mixnet::fetch::MixnetFetchError;
+        if !crate::mixnet::probe::probe_eligible(request.url) {
+            return Err(MixnetFetchError::Ineligible(request.url.clone()).into());
+        }
+        if request.timeout.is_zero() {
             return Err(MixnetFetchError::ZeroTimeout.into());
         }
-        let session_dial = self.mixnet_only_route()?.dial();
-        crate::mixnet::fetch::fetch_url(&self.exit_pools, session_dial, &url, timeout)
+        crate::mixnet::fetch::fetch_url(&self.pools, self.session.dial(), request)
             .await
             .map_err(LightClientError::from)
     }

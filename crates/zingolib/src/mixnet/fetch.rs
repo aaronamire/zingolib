@@ -1,4 +1,5 @@
-//! An HTTPS GET request over the mixnet for a consumer.
+//! An HTTPS request over the mixnet for a consumer: a GET, or a POST of a
+//! JSON body.
 //!
 //! The call makes one attempt and records exit health only when a
 //! response arrives.
@@ -20,8 +21,13 @@ use crate::mixnet::speed::Member;
 /// The maximum time to establish the connection.
 pub const FETCH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+const MIB: usize = 1024 * 1024;
+
 /// The maximum size of a response body, in bytes.
-pub const FETCH_BODY_LIMIT: usize = 1024 * 1024;
+pub const FETCH_BODY_LIMIT: usize = MIB;
+
+/// The largest body limit a caller may ask of a POST, in bytes.
+pub const POST_BODY_LIMIT_MAX: usize = 4 * MIB;
 
 /// Acquires a client on the fetch exit and its SOCKS5 address. The first
 /// run of a session uses the client that boot verified. Each later run
@@ -82,6 +88,9 @@ pub enum MixnetFetchError {
     /// The timeout is zero.
     #[error("the fetch timeout must be greater than zero")]
     ZeroTimeout,
+    /// The body limit asked of a POST is over [`POST_BODY_LIMIT_MAX`].
+    #[error("a POST body limit is at most {POST_BODY_LIMIT_MAX} bytes; got {0}")]
+    BodyLimitTooLarge(usize),
     /// The deadline passed before the request started.
     #[error("the fetch exceeded its {}ms deadline before the request started", timeout.as_millis())]
     DeadlineExceeded {
@@ -94,7 +103,7 @@ pub enum MixnetFetchError {
     /// The request failed.
     #[error(transparent)]
     Request(Box<Socks5FetchError>),
-    /// The body is larger than [`FETCH_BODY_LIMIT`].
+    /// The body is larger than the limit of the call.
     #[error("the response body is larger than {limit} bytes")]
     BodyTooLarge {
         /// The limit in bytes.
@@ -111,35 +120,52 @@ impl From<HttpResponseError> for MixnetFetchError {
     }
 }
 
+/// What one request sends: the URL, the JSON body of a POST (none for a
+/// GET), the deadline of the whole call and the largest body it accepts.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FetchRequest<'a> {
+    pub(crate) url: &'a http::Uri,
+    pub(crate) json_body: Option<&'a str>,
+    pub(crate) timeout: Duration,
+    pub(crate) body_limit: usize,
+}
+
 async fn request_by_deadline(
     dial: ConduitDial,
-    url: &http::Uri,
+    request: FetchRequest<'_>,
     deadline: tokio::time::Instant,
-    timeout: Duration,
 ) -> Result<HttpResponse, MixnetFetchError> {
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     if remaining.is_zero() {
-        return Err(MixnetFetchError::DeadlineExceeded { timeout });
+        return Err(MixnetFetchError::DeadlineExceeded {
+            timeout: request.timeout,
+        });
     }
-    Ok(dial
-        .fetch_response(
-            &url.to_string(),
-            remaining,
-            remaining.min(FETCH_CONNECT_TIMEOUT),
-            FETCH_BODY_LIMIT,
-        )
-        .await?)
+    let url = request.url.to_string();
+    let connect_timeout = remaining.min(FETCH_CONNECT_TIMEOUT);
+    Ok(match request.json_body {
+        None => {
+            dial.fetch_response(&url, remaining, connect_timeout, request.body_limit)
+                .await?
+        }
+        Some(body) => {
+            dial.post_json_response(&url, body, remaining, connect_timeout, request.body_limit)
+                .await?
+        }
+    })
 }
 
-/// Sends one GET request to `url` within `timeout`. It uses a client
-/// acquired for this call, or `session_dial` if the session cannot create
-/// clients.
+/// - Acquires a mixnet client for this call when the session can create
+///   one, else dials `session_dial`.
+/// - Sends one request over the mixnet.
+/// - Spawns a task that retires the acquired client, convicting its exit
+///   when the request failed in transit.
 pub(crate) async fn fetch_url(
     pools: &Arc<Pools>,
     session_dial: ConduitDial,
-    url: &http::Uri,
-    timeout: Duration,
+    request: FetchRequest<'_>,
 ) -> Result<MixnetFetch, MixnetFetchError> {
+    let timeout = request.timeout;
     let dispatched = std::time::Instant::now();
     let deadline = tokio::time::Instant::now() + timeout;
     let acquired = if pools.acquirer().is_some() {
@@ -156,7 +182,7 @@ pub(crate) async fn fetch_url(
         None => session_dial,
     };
     let via_socks5 = dial.socks5().to_string();
-    let response = request_by_deadline(dial, url, deadline, timeout).await;
+    let response = request_by_deadline(dial, request, deadline).await;
     if let Some((member, _)) = acquired {
         match &response {
             Err(failure) if suspects_exit(failure) => close_arbitrated(pools.clone(), member),
@@ -187,6 +213,15 @@ mod tests {
 
     const A_TIMEOUT: Duration = Duration::from_millis(1);
 
+    fn get(url: &http::Uri, timeout: Duration) -> FetchRequest<'_> {
+        FetchRequest {
+            url,
+            json_body: None,
+            timeout,
+            body_limit: FETCH_BODY_LIMIT,
+        }
+    }
+
     #[test]
     fn a_failure_that_never_used_the_exit_does_not_suspect_it() {
         assert!(!suspects_exit(&MixnetFetchError::DeadlineExceeded {
@@ -208,9 +243,8 @@ mod tests {
 
         let failure = request_by_deadline(
             conduit.dial(),
-            &url,
+            get(&url, FETCH_CONNECT_TIMEOUT),
             tokio::time::Instant::now() + FETCH_CONNECT_TIMEOUT,
-            FETCH_CONNECT_TIMEOUT,
         )
         .await
         .expect_err("nothing listens on the conduit's port");
@@ -225,8 +259,9 @@ mod tests {
         let url: http::Uri = "https://rates.test/latest".parse().expect("static uri");
         let timeout = Duration::from_millis(1);
 
-        let error = request_by_deadline(conduit.dial(), &url, tokio::time::Instant::now(), timeout)
-            .await
+        let error =
+            request_by_deadline(conduit.dial(), get(&url, timeout), tokio::time::Instant::now())
+                .await
             .expect_err("no time remains for the request");
         assert!(
             matches!(error, MixnetFetchError::DeadlineExceeded { timeout: given } if given == timeout),
