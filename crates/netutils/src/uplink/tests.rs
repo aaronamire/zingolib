@@ -464,3 +464,78 @@ async fn live_nym_access_reaches_the_indexer_and_fetches_through_exits() {
     assert!(page.is_ok(), "GET through a fresh exit: {page:?}");
     access.shutdown().await;
 }
+
+/// The refusals of `post_json` that need no network: no request leaves for any of them
+#[tokio::test]
+async fn post_json_refuses_before_any_request() {
+    use super::access::POST_BODY_LIMIT_MAX;
+    use super::{HttpGetError, NetworkAccess};
+
+    let access = NetworkAccess::start(None);
+    let url: http::Uri = "https://light.zcash.me/zns-testnet".parse().expect("uri");
+    let body = || String::from(r#"{"jsonrpc":"2.0","id":1,"method":"resolve","params":{}}"#);
+    let deadline = Duration::from_secs(1);
+
+    let refused = access
+        .post_json(url.clone(), body(), deadline, POST_BODY_LIMIT_MAX)
+        .await;
+    assert!(
+        matches!(refused, Err(HttpGetError::SenderExposed)),
+        "mixnet off = no POST: {refused:?}"
+    );
+    let refused = access
+        .post_json(
+            "http://light.zcash.me/zns-testnet".parse().expect("uri"),
+            body(),
+            deadline,
+            POST_BODY_LIMIT_MAX,
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(HttpGetError::NotHttps)),
+        "{refused:?}"
+    );
+    let refused = access
+        .post_json(url.clone(), body(), Duration::ZERO, POST_BODY_LIMIT_MAX)
+        .await;
+    assert!(
+        matches!(refused, Err(HttpGetError::ZeroDeadline)),
+        "{refused:?}"
+    );
+    let refused = access
+        .post_json(url, body(), deadline, POST_BODY_LIMIT_MAX + 1)
+        .await;
+    assert!(
+        matches!(refused, Err(HttpGetError::BodyLimitTooLarge(limit)) if limit == POST_BODY_LIMIT_MAX + 1),
+        "{refused:?}"
+    );
+    access.shutdown().await;
+}
+
+/// Live: Nym mainnet + the Zcash Names testnet resolver, mixnet on
+#[cfg(feature = "nym")]
+#[tokio::test(flavor = "multi_thread")]
+async fn live_nym_access_posts_json_through_an_exit() {
+    use super::NetworkAccess;
+    use super::NymConfig;
+    use super::access::POST_BODY_LIMIT_MAX;
+
+    let _one_at_a_time = crate::nym::LIVE_TEST.lock().await;
+    let access = NetworkAccess::start(Some(NymConfig::default()));
+    let answer = access
+        .post_json(
+            "https://light.zcash.me/zns-testnet".parse().expect("uri"),
+            String::from(r#"{"jsonrpc":"2.0","id":1,"method":"status","params":{}}"#),
+            Duration::from_secs(60),
+            POST_BODY_LIMIT_MAX,
+        )
+        .await
+        .expect("POST through a fresh exit");
+    assert_eq!(answer.status, http::StatusCode::OK);
+    let reply: serde_json::Value = serde_json::from_slice(&answer.body).expect("JSON-RPC reply");
+    // The answer is the testnet registry's own report. Whether it is synced
+    // at this moment is the server's business, not the transport's.
+    let viewing_key = reply["result"]["viewing_key"].as_str().unwrap_or_default();
+    assert!(viewing_key.starts_with("uviewtest1"), "{reply}");
+    access.shutdown().await;
+}

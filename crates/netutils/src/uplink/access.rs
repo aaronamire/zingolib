@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use http::Uri;
+use http_body_util::{Empty, Full};
 use hyper::body::Bytes;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::connect::dns::Name;
@@ -20,6 +21,8 @@ use crate::GetClientError;
 use crate::time::INDEXER_CONNECT_TIMEOUT;
 
 const GET_BODY_LIMIT: usize = 1 << 20;
+/// The largest reply [`NetworkAccess::post_json`] accepts: the Zcash Names resolver's own response limit
+pub const POST_BODY_LIMIT_MAX: usize = 4 << 20;
 
 #[cfg(feature = "nym")]
 pub use crate::nym::{NymClient, NymConfig, NymStatus};
@@ -59,13 +62,17 @@ pub struct HttpResponse {
 pub enum HttpGetError {
     #[error("only https URLs are fetched")]
     NotHttps,
-    #[error("GET refused: mixnet off, the host would see the wallet's IP")]
+    #[error("request refused: mixnet off, the host would see the wallet's IP")]
     SenderExposed,
+    #[error("a zero deadline leaves no time to answer")]
+    ZeroDeadline,
+    #[error("a body limit of {0} bytes is over {POST_BODY_LIMIT_MAX}")]
+    BodyLimitTooLarge(usize),
     #[error("invalid request: {0}")]
     Request(#[from] http::Error),
     #[error("fetch: {0}")]
     Fetch(#[from] hyper_util::client::legacy::Error),
-    #[error("response body unreadable or over {GET_BODY_LIMIT} bytes")]
+    #[error("response body unreadable or over its size limit")]
     Body,
     #[error("no answer within {0:?}")]
     Deadline(Duration),
@@ -187,14 +194,50 @@ impl NetworkAccess {
     /// `GET url` through a fresh Nym exit per call (calls stay unlinkable)
     /// - mixnet off: refused (the host would see the wallet's IP)
     pub async fn get(&self, url: Uri) -> Result<HttpResponse, HttpGetError> {
-        if url.scheme_str() != Some("https") {
+        let request = http::Request::get(url).body(Empty::<Bytes>::new())?;
+        self.send(request, crate::time::ROUTED_CONNECT_TIMEOUT, GET_BODY_LIMIT)
+            .await
+    }
+
+    /// `POST url` with a JSON body through a fresh Nym exit per call, as [`Self::get`]; no redirect is followed
+    /// - mixnet off: refused (the host would see the wallet's IP)
+    /// - zero `deadline`, or `body_limit` over [`POST_BODY_LIMIT_MAX`]: refused before any request
+    pub async fn post_json(
+        &self,
+        url: Uri,
+        json_body: String,
+        deadline: Duration,
+        body_limit: usize,
+    ) -> Result<HttpResponse, HttpGetError> {
+        if deadline.is_zero() {
+            return Err(HttpGetError::ZeroDeadline);
+        }
+        if body_limit > POST_BODY_LIMIT_MAX {
+            return Err(HttpGetError::BodyLimitTooLarge(body_limit));
+        }
+        self.send(json_post(url, json_body)?, deadline, body_limit)
+            .await
+    }
+
+    async fn send<B>(
+        &self,
+        request: http::Request<B>,
+        deadline: Duration,
+        body_limit: usize,
+    ) -> Result<HttpResponse, HttpGetError>
+    where
+        B: hyper::body::Body<Data = Bytes> + Send + Unpin + 'static,
+        B::Error: std::error::Error + Send + Sync + 'static,
+    {
+        if request.uri().scheme_str() != Some("https") {
             return Err(HttpGetError::NotHttps);
         }
         #[cfg(feature = "nym")]
         if let Some(nym) = &self.0.nym {
-            let deadline = crate::time::ROUTED_CONNECT_TIMEOUT;
-            return fetch(crate::nym_transport(nym), url, deadline).await;
+            return fetch(crate::nym_transport(nym), request, deadline, body_limit).await;
         }
+        #[cfg(not(feature = "nym"))]
+        let _no_mixnet_to_use = (deadline, body_limit);
         Err(HttpGetError::SenderExposed)
     }
 
@@ -311,13 +354,27 @@ fn tcp_timing_dns(
     }))
 }
 
+/// A `POST` of `json_body` to `url`, declared as JSON
+fn json_post(url: Uri, json_body: String) -> Result<http::Request<Full<Bytes>>, http::Error> {
+    http::Request::post(url)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(json_body)))
+}
+
 #[cfg(feature = "nym")]
-async fn fetch<C>(transport: C, url: Uri, deadline: Duration) -> Result<HttpResponse, HttpGetError>
+async fn fetch<C, B>(
+    transport: C,
+    request: http::Request<B>,
+    deadline: Duration,
+    body_limit: usize,
+) -> Result<HttpResponse, HttpGetError>
 where
     hyper_rustls::HttpsConnector<C>:
         hyper_util::client::legacy::connect::Connect + Clone + Send + Sync + 'static,
+    B: hyper::body::Body<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: std::error::Error + Send + Sync + 'static,
 {
-    use http_body_util::{BodyExt, Empty, Limited};
+    use http_body_util::{BodyExt, Limited};
     use hyper_rustls::HttpsConnectorBuilder;
     use hyper_util::client::legacy::Client;
     use hyper_util::rt::TokioExecutor;
@@ -329,14 +386,40 @@ where
         .enable_http2()
         .wrap_connector(transport);
     let client = Client::builder(TokioExecutor::new()).build(https);
-    let request = http::Request::get(url).body(Empty::<Bytes>::new())?;
     let answer = async {
         let response = client.request(request).await?;
         let status = response.status();
-        let body = Limited::new(response.into_body(), GET_BODY_LIMIT).collect();
+        let body = Limited::new(response.into_body(), body_limit).collect();
         let body = body.await.map_err(|_| HttpGetError::Body)?.to_bytes();
         Ok(HttpResponse { status, body })
     };
     let answered = tokio::time::timeout(deadline, answer).await;
     answered.map_err(|_| HttpGetError::Deadline(deadline))?
+}
+
+#[cfg(test)]
+mod json_post_shape {
+    use http_body_util::BodyExt;
+
+    #[tokio::test]
+    async fn a_json_post_carries_its_body_and_content_type() {
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"resolve","params":{}}"#;
+        let request = super::json_post(
+            "https://light.zcash.me/zns-testnet".parse().expect("uri"),
+            body.to_owned(),
+        )
+        .expect("request");
+        assert_eq!(request.method(), http::Method::POST);
+        assert_eq!(
+            request.headers().get(http::header::CONTENT_TYPE),
+            Some(&http::HeaderValue::from_static("application/json"))
+        );
+        let sent = request
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        assert_eq!(sent, body.as_bytes());
+    }
 }

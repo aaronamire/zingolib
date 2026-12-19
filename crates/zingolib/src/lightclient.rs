@@ -467,6 +467,19 @@ impl LightClient {
         }
     }
 
+    /// The session's network access, owned, for a request through the mixnet
+    ///
+    /// A caller holding the wallet behind a lock takes it, releases the lock, then makes the request.
+    /// - offline: [`LightClientError::Offline`]
+    /// - mixnet off: [`zl_netutils::GetClientError::MixnetOff`] (a request would show the host the wallet's IP)
+    pub fn mixnet_access(&self) -> Result<zl_netutils::NetworkAccess, LightClientError> {
+        let access = self.network.access().ok_or(LightClientError::Offline)?;
+        if self.network.nym().is_none() {
+            return Err(zl_netutils::GetClientError::MixnetOff.into());
+        }
+        Ok(access.clone())
+    }
+
     pub fn nym(&self) -> Option<&zl_netutils::uplink::NymConfig> {
         self.network.nym()
     }
@@ -593,11 +606,15 @@ impl LightClient {
         use crate::wallet::error::PriceError;
 
         let dispatched = std::time::Instant::now();
-        let access = self.network.access().ok_or(LightClientError::Offline)?;
-        if self.network.nym().is_none() {
-            return Err(PriceError::SenderExposed.into());
-        }
-        let raced = crate::price::race(access).await.map_err(PriceError::from)?;
+        let access = self.mixnet_access().map_err(|refused| match refused {
+            LightClientError::ClientError(zl_netutils::GetClientError::MixnetOff) => {
+                PriceError::SenderExposed.into()
+            }
+            other => other,
+        })?;
+        let raced = crate::price::race(&access)
+            .await
+            .map_err(PriceError::from)?;
         Ok(PriceFetch {
             usd: raced.price.price_usd,
             source: raced.source,
@@ -970,6 +987,30 @@ mod tests {
             assert!(
                 matches!(error, crate::lightclient::error::LightClientError::Offline),
                 "the failure must be typed, not prose: {error}"
+            );
+        }
+    }
+
+    mod mixnet_access_contract {
+        use super::LightClient;
+        use crate::testutils::synthetic_wallet::SyntheticWalletBuilder;
+
+        /// An offline client has no network access to hand out, so no request can leave through it
+        #[tokio::test]
+        async fn an_offline_client_hands_out_no_access() {
+            let wallet = SyntheticWalletBuilder::new(
+                crate::testutils::test_vectors::seeds::HOSPITAL_MUSEUM_SEED,
+            )
+            .build();
+            let client = LightClient::new_for_test(wallet).await;
+
+            let refused = client.mixnet_access();
+            assert!(
+                matches!(
+                    refused,
+                    Err(crate::lightclient::error::LightClientError::Offline)
+                ),
+                "the refusal must be typed: {refused:?}"
             );
         }
     }
